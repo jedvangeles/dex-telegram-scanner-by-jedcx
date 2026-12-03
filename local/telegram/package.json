@@ -1,0 +1,12 @@
+{
+  "name": "dex-telegram-permissions",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "teleproto": "1.234.0"
+  }
+}

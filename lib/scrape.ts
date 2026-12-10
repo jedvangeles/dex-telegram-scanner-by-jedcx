@@ -93,6 +93,15 @@ function sameFilters(a: URL, b: URL) {
 // read ranks from the page and keep the same filters on the next page
 export function parseRanking(html: string, listing: URL, chain: Chain, saved = false) {
   const rows = new Map<number, string>();
+  // solana links can be lowercase even when the page data has the real address -jedcx
+  const solanaAddresses = new Map<string, string | null>();
+  if (chain === 'solana') {
+    for (const [, address] of html.matchAll(/"pairAddress"\s*:\s*"([1-9A-HJ-NP-Za-km-z]{32,44})"/g)) {
+      const key = address.toLowerCase();
+      if (!solanaAddresses.has(key)) solanaAddresses.set(key, address);
+      else if (solanaAddresses.get(key) !== address) solanaAddresses.set(key, null);
+    }
+  }
   const page = Number(listing.pathname.match(rankingPage)?.[1] ?? '1');
   const base = listing.pathname.replace(rankingPage, '');
   const nextPath = base + '/page-' + (page + 1);
@@ -108,7 +117,10 @@ export function parseRanking(html: string, listing: URL, chain: Chain, saved = f
     const firstSpan = match[3].match(/<span\b[^>]*>([\s\S]*?)<\/span\s*>/i)?.[1];
     if (!firstSpan) continue;
     const rank = Number(plainText(firstSpan).match(/^#\s*([\d,]+)$/)?.[1]?.replaceAll(',', ''));
-    if (Number.isInteger(rank) && rank > 0) rows.set(rank, parts[2]);
+    if (Number.isInteger(rank) && rank > 0) {
+      const address = parts[2];
+      rows.set(rank, address === address.toLowerCase() ? solanaAddresses.get(address) ?? address : address);
+    }
   }
 
   if (!rows.size && !/Nothing to see here(?:\.{3}|…)|No (?:pairs|results) found/i.test(html)) {
@@ -228,8 +240,19 @@ async function fetchPublic(url: URL, timeout: number, accept: string) {
   return fetch(url, { headers: { accept }, redirect: 'manual', signal: AbortSignal.timeout(timeout) });
 }
 
-async function getPairs(chain: Chain, addresses: string[], signal?: AbortSignal) {
+let nextPairRequest = 0;
+let pairRateLimitedUntil = 0;
+
+// space out api calls across chains, including single pair lookups -jedcx
+async function getPairs(chain: Chain, addresses: string[], signal?: AbortSignal): Promise<Pair[]> {
+  signal?.throwIfAborted();
+  const start = Math.max(Date.now(), nextPairRequest);
+  nextPairRequest = start + 250;
   try {
+    const wait = start - Date.now();
+    if (wait > 0) await new Promise<void>(resolve => setTimeout(resolve, wait));
+    signal?.throwIfAborted();
+    if (Date.now() < pairRateLimitedUntil) throw new Error('DEX Screener rate limited pair lookups (HTTP 429). Try again shortly.');
     const url = new URL('/latest/dex/pairs/' + chain + '/' + addresses.join(','), dexApi);
     const timeout = AbortSignal.timeout(14000);
     const response = await fetch(url, {
@@ -238,11 +261,27 @@ async function getPairs(chain: Chain, addresses: string[], signal?: AbortSignal)
       credentials: 'omit',
       signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
     });
-    if (!response.ok) throw new Error('Pair lookup failed.');
-    const payload = await response.json() as { pairs?: Pair[] | null };
-    return Array.isArray(payload.pairs) ? payload.pairs : [];
-  } catch {
-    return [];
+    if (response.status === 429) {
+      const retry = response.headers.get('retry-after');
+      const seconds = retry === null ? NaN : Number(retry);
+      const retryAt = retry === null ? NaN : Date.parse(retry);
+      pairRateLimitedUntil = Math.max(pairRateLimitedUntil, Date.now() + (
+        Number.isFinite(seconds) ? Math.max(1000, seconds * 1000)
+          : Number.isFinite(retryAt) ? Math.max(1000, retryAt - Date.now()) : 60000
+      ));
+      throw new Error('DEX Screener rate limited pair lookups (HTTP 429). Try again shortly.');
+    }
+    if (response.status === 404 || (addresses.length > 1 && [400, 414, 422].includes(response.status))) return [];
+    if (!response.ok) throw new Error('DEX Screener pair lookup returned HTTP ' + response.status + '.');
+    const payload = await response.json() as { pairs?: Pair[] | null; pair?: Pair | null } | null;
+    if (payload?.pairs?.length && Array.isArray(payload.pairs)) return payload.pairs;
+    if (payload?.pair) return [payload.pair];
+    if (payload?.pairs === null || Array.isArray(payload?.pairs) || payload?.pair === null) return [];
+    throw new Error('DEX Screener returned an unexpected pair lookup response.');
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (error instanceof Error && error.message.startsWith('DEX Screener')) throw error;
+    throw new Error('Could not read pair details from the DEX Screener API. Check your connection and try again.');
   }
 }
 
@@ -267,16 +306,39 @@ export async function scan(listing: URL, chain: Chain): Promise<PageResult> {
 
 // get the token details for the ranked pairs we already found
 export async function lookupRankedPairs(ranked: readonly RankedPair[], chain: Chain, signal?: AbortSignal): Promise<PageResult> {
-  const addresses = Array.from(new Set(ranked.map(row => row.address.toLowerCase())));
+  // keep solana addresses case sensitive when sending and matching them -jedcx
+  const key = (address: string) => chain === 'solana' ? address : address.toLowerCase();
+  const addresses = [...new Set(ranked.map(row => key(row.address)))];
   const chunks = Array.from({ length: Math.ceil(addresses.length / 20) }, (_, index) => addresses.slice(index * 20, (index + 1) * 20));
-  const pairs = new Map((await parallel(chunks, 4, chunk => getPairs(chain, chunk, signal)))
-    .flat().filter(pair => pair?.chainId === chain && typeof pair.pairAddress === 'string')
-    .map(pair => [pair.pairAddress.toLowerCase(), pair]));
-  if (ranked.length && !pairs.size) throw new Error('The listing loaded, but the DEX Screener API returned no pair details. Try again.');
+  const pairs = new Map<string, Pair>();
+  let failure: unknown;
+  const collect = async (requested: string[]) => {
+    try {
+      for (const pair of await getPairs(chain, requested, signal)) {
+        if (pair?.chainId !== chain || typeof pair.pairAddress !== 'string') continue;
+        const address = key(pair.pairAddress);
+        if (requested.includes(address)) pairs.set(address, pair);
+      }
+    } catch (error) {
+      signal?.throwIfAborted();
+      failure ??= error;
+      return false;
+    }
+    return true;
+  };
+  // try individual addresses if the api accepted a batch but left pairs out -jedcx
+  const retry = (await parallel(chunks, 4, async chunk =>
+    await collect(chunk) && chunk.length > 1 ? chunk.filter(address => !pairs.has(address)) : []
+  )).flat();
+  if (!failure) await parallel(retry, 4, address => failure ? Promise.resolve(false) : collect([address]));
+  if (ranked.length && !pairs.size) {
+    if (failure) throw failure;
+    throw new Error('The rankings loaded, but DEX Screener returned no matching pair details.');
+  }
   const links: Result[] = [];
   let checked = 0;
   for (const { address, rank } of ranked) {
-    const pair = pairs.get(address.toLowerCase());
+    const pair = pairs.get(key(address));
     if (!pair) continue;
     checked++;
     for (const url of linkCandidates(pair.info)) {

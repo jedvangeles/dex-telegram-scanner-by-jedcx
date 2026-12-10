@@ -31,6 +31,8 @@ function savedFileKey(file: File) {
 
 // keep access errors separate so the row can link to the exact page that failed -jedcx
 class ListingAccessError extends Error {}
+// the browser can look up saved pairs if the local route is missing -jedcx
+class ScrapeRouteUnavailableError extends Error {}
 
 async function requestApi<T>(body: Record<string, unknown>, signal: AbortSignal): Promise<T> {
   const response = await fetch('/api/scrape', {
@@ -40,6 +42,7 @@ async function requestApi<T>(body: Record<string, unknown>, signal: AbortSignal)
   if (!response.ok || !result) {
     const message = result?.error ?? 'The server did not return results. Try again.';
     if (result?.code === 'listing-blocked') throw new ListingAccessError(message);
+    if (response.status === 404 || response.status === 405) throw new ScrapeRouteUnavailableError(message);
     throw new Error(message);
   }
   return result;
@@ -209,8 +212,9 @@ export default function Page() {
               let data: PageResult;
               try {
                 data = await requestApi({ action: 'pairs', chain, ranked: batch }, signal);
-              } catch {
+              } catch (error) {
                 signal.throwIfAborted();
+                if (!(error instanceof TypeError || error instanceof ScrapeRouteUnavailableError)) throw error;
                 data = await lookupRankedPairs(batch, chain, signal);
               }
               gathered.push(...data.links);

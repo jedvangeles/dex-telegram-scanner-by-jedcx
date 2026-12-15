@@ -1,0 +1,14 @@
+.git
+.github
+**/node_modules
+**/.data
+**/.env*
+**/.dev.vars*
+**/*.pem
+**/*.key
+**/*.sqlite*
+**/telegram-session.json
+**/*.zip
+.wrangler
+.next
+dist

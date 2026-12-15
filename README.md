@@ -80,6 +80,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) if you want to report an issue or send a 
 - 2026-12-03 · updated the readme with a plain guide to setup and the main features.
 - 2026-12-03 · opened the optional import panel by default and added a browser link for the exact ranking page when access fails.
 
+- 2026-12-10 · kept the original solana pair addresses and added individual lookups when a batch leaves pairs out.
+
 ## License
 
 The scanner code is under the [MIT License](LICENSE). Include the license notice if you share the code or a modified copy. The fonts, libraries, and vendor files have their own notices in the project.

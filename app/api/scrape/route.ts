@@ -14,7 +14,8 @@ export async function POST(request: Request) {
     if (data?.action === 'pairs' && chains.some(chain => chain.id === data.chain) && Array.isArray(data.ranked)
         && data.ranked.length <= 100 && data.ranked.every((row: RankedPair | null) => row && Number.isInteger(row.rank)
           && row.rank >= 1 && row.rank <= 500 && typeof row.address === 'string' && /^[a-z0-9]{20,80}$/i.test(row.address))) {
-      return Response.json(await lookupRankedPairs(data.ranked, data.chain as Chain));
+      // stop looking up imported pairs if the user cancels -jedcx
+      return Response.json(await lookupRankedPairs(data.ranked, data.chain as Chain, request.signal));
     }
     if (data?.action === 'classify' && Array.isArray(data.urls) && data.urls.length <= 12) {
       const urls = data.urls.map((url: unknown) => telegramUrl(url));
